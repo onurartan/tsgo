@@ -1,0 +1,472 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+// ==================================================================
+// 1. FRONTEND IMPORTS
+// ==================================================================
+client import (
+	"react"
+	"{ useState, useEffect, useRef, useLayoutEffect } from 'react'"
+	"{ Send, User, Hash, LogOut, Copy, CheckCircle, MessageSquare, Users, AlertCircle, Zap, PlusCircle, ArrowRight, Loader2 } from 'lucide-react'"
+	"{ clsx } from 'clsx'"
+	"{ motion, AnimatePresence } from 'framer-motion'"
+)
+
+// ==================================================================
+// 2. DATA MODELS
+// ==================================================================
+
+type WsMessage struct {
+	Type      string `json:"type"`      
+	Sender    string `json:"sender"`    
+	Content   string `json:"content"`   
+	GroupID   string `json:"groupId"`   
+	Timestamp string `json:"timestamp"` 
+	Color     string `json:"color"`     
+}
+
+// ==================================================================
+// 3. GO BACKEND (WebSocket Engine)
+// ==================================================================
+
+type Hub struct {
+	clients    map[*Client]bool
+	broadcast  chan WsMessage
+	register   chan *Client
+	unregister chan *Client
+	mu         sync.RWMutex 
+}
+
+func newHub() *Hub {
+	return &Hub{
+		broadcast:  make(chan WsMessage),
+		register:   make(chan *Client),
+		unregister: make(chan *Client),
+		clients:    make(map[*Client]bool),
+	}
+}
+
+func (h *Hub) run() {
+	for {
+		select {
+		case client := <-h.register:
+			h.mu.Lock()
+			h.clients[client] = true
+			h.mu.Unlock()
+			
+
+		case client := <-h.unregister:
+			h.mu.Lock()
+			if _, ok := h.clients[client]; ok {
+				delete(h.clients, client)
+				close(client.send)
+			}
+			h.mu.Unlock()
+
+		case message := <-h.broadcast:
+			h.broadcastToGroup(message)
+		}
+	}
+}
+
+func (h *Hub) broadcastToGroup(msg WsMessage) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for client := range h.clients {
+		if client.groupID == msg.GroupID {
+			select {
+			case client.send <- msg:
+			default:
+				close(client.send)
+				delete(h.clients, client)
+			}
+		}
+	}
+}
+
+type Client struct {
+	hub      *Hub
+	conn     *websocket.Conn
+	send     chan WsMessage
+	username string
+	groupID  string
+	color    string
+}
+
+var colors = []string{"bg-red-500", "bg-blue-500", "bg-green-500", "bg-yellow-500", "bg-purple-500", "bg-pink-500", "bg-indigo-500", "bg-orange-500"}
+
+func (c *Client) readPump() {
+	defer func() {
+		c.hub.unregister <- c
+		c.conn.Close()
+	}()
+	for {
+		var msg WsMessage
+		err := c.conn.ReadJSON(&msg)
+		if err != nil { break }
+		msg.Sender = c.username
+		msg.GroupID = c.groupID
+		msg.Timestamp = time.Now().Format("15:04")
+		msg.Color = c.color
+		msg.Type = "msg"
+		c.hub.broadcast <- msg
+	}
+}
+
+func (c *Client) writePump() {
+	defer c.conn.Close()
+	for {
+		select {
+		case msg, ok := <-c.send:
+			if !ok {
+				c.conn.WriteMessage(websocket.CloseMessage, []byte{})
+				return
+			}
+			c.conn.WriteJSON(msg)
+		}
+	}
+}
+
+var hub = newHub()
+
+func init() {
+	go hub.run()
+}
+
+// ==================================================================
+// 4. SERVER HANDLERS
+// ==================================================================
+
+var upgrader = websocket.Upgrader{
+	ReadBufferSize:  1024,
+	WriteBufferSize: 1024,
+	CheckOrigin: func(r *http.Request) bool { return true },
+}
+
+server func ServeWs(w http.ResponseWriter, r *http.Request) {
+	username := r.URL.Query().Get("username")
+	groupID := r.URL.Query().Get("groupId")
+
+	if username == "" || groupID == "" {
+		http.Error(w, "Missing params", 400)
+		return
+	}
+
+	for c := range hub.clients {
+		if c.groupID == groupID && strings.EqualFold(c.username, username) {
+			// Close old connection
+			c.conn.Close()
+			delete(hub.clients, c)
+		}
+	}
+	hub.mu.Unlock()
+
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		log.Println("Upgrade Error:", err)
+		return
+	}
+
+	client := &Client{
+		hub:      hub,
+		conn:     conn,
+		send:     make(chan WsMessage, 256),
+		username: username,
+		groupID:  groupID,
+		color:    colors[len(username)%len(colors)],
+	}
+
+	client.hub.register <- client
+	go client.writePump()
+	go client.readPump()
+}
+
+// ==================================================================
+// 5. ENTRY POINT
+// ==================================================================
+
+func ChatApp() Page {
+	return Page{
+		Title:      "Tsgo Chat",
+		Background: "bg-[#09090b]",
+		Body:       Render("Root", nil),
+	}
+}
+
+// ==================================================================
+// 6. FRONTEND (REACT)
+// ==================================================================
+
+client func Root() {
+	const getUrlGroup = () => {
+		const params = new URLSearchParams(window.location.search);
+		return params.get("groupId") || "";
+	};
+
+	const [screen, setScreen] = useState("login");
+	const [user, setUser] = useState({ username: "", groupId: getUrlGroup() });
+	const [ws, setWs] = useState(null);
+	const [messages, setMessages] = useState([]);
+	const [error, setError] = useState("");
+	const [loading, setLoading] = useState(false); // Connection loading state
+
+	const connect = (username, groupId) => {
+		setError("");
+		setLoading(true);
+		
+		const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+		const url = `${protocol}//${window.location.host}/api/ServeWs?username=${username}&groupId=${groupId}`;
+		
+		const socket = new WebSocket(url);
+
+		socket.onopen = () => {
+			setLoading(false);
+			setUser({ username, groupId });
+			setScreen("chat");
+			const newUrl = `${window.location.pathname}?groupId=${groupId}`;
+			window.history.pushState({path:newUrl},'',newUrl);
+		};
+
+		socket.onmessage = (event) => {
+			const msg = JSON.parse(event.data);
+			setMessages(prev => [...prev, msg]);
+		};
+
+		socket.onerror = (e) => {
+			console.error("WS Error:", e);
+			setLoading(false);
+			setError("Connection failed. Server might be busy.");
+			socket.close();
+		};
+
+		socket.onclose = (e) => {
+			setLoading(false);
+			
+			if (!e.wasClean && e.code !== 1000) {
+				setScreen("login");
+			}
+		};
+
+		setWs(socket);
+	};
+
+	const sendMessage = (text) => {
+		if (ws && ws.readyState === WebSocket.OPEN) {
+			ws.send(JSON.stringify({ content: text }));
+		}
+	};
+
+	const logout = () => {
+		if (ws) ws.close(1000); // Normal closure
+		setScreen("login");
+		setMessages([]);
+		window.history.pushState({}, document.title, window.location.pathname);
+	};
+
+	return (
+		<div className="h-screen w-full flex flex-col items-center justify-center font-sans text-gray-200 bg-[url('https://grainy-gradients.vercel.app/noise.svg')] bg-opacity-5">
+			<AnimatePresence mode="wait">
+				{screen === "login" ? (
+					<LoginScreen 
+						key="login" 
+						defaultGroup={user.groupId} 
+						onJoin={connect} 
+						error={error}
+						loading={loading}
+					/>
+				) : (
+					<ChatScreen 
+						key="chat" 
+						user={user} 
+						messages={messages} 
+						onSend={sendMessage} 
+						onLogout={logout} 
+					/>
+				)}
+			</AnimatePresence>
+		</div>
+	)
+}
+
+client func LoginScreen(props: any) {
+	const userRef = useRef(null);
+	const groupRef = useRef(null);
+	const [mode, setMode] = useState(props.defaultGroup ? "join" : "create");
+
+	const handleJoin = (e) => {
+		e.preventDefault();
+		const u = userRef.current.value.trim();
+		const g = groupRef.current.value.trim();
+		if (!u || !g) return;
+		props.onJoin(u, g);
+	};
+
+	const handleCreate = (e) => {
+		e.preventDefault();
+		const u = userRef.current.value.trim();
+		if (!u) return;
+		const newId = Math.random().toString(36).substring(2, 8); 
+		props.onJoin(u, "room-" + newId);
+	};
+
+	return (
+		<motion.div 
+			initial={{opacity:0, scale:0.95}} animate={{opacity:1, scale:1}} exit={{opacity:0, scale:1.05}}
+			className="w-full max-w-sm bg-[#121214] border border-white/10 p-8 rounded-3xl shadow-2xl relative overflow-hidden backdrop-blur-xl"
+		>
+			<div className="flex flex-col items-center mb-8">
+				<div className="w-16 h-16 bg-gradient-to-tr from-indigo-500 to-purple-500 rounded-2xl flex items-center justify-center shadow-lg shadow-indigo-500/20 mb-4">
+					<MessageSquare className="text-white" size={32} />
+				</div>
+				<h1 className="text-2xl font-bold text-white tracking-tight">Tsgo Chat</h1>
+				<p className="text-gray-500 text-sm">Real-time collaboration suite</p>
+			</div>
+
+			<div className="flex bg-black/40 p-1 rounded-xl mb-6 border border-white/5">
+				<button onClick={()=>setMode("create")} className={clsx("flex-1 py-2 text-xs font-medium rounded-lg transition-all", mode==="create"?"bg-white/10 text-white shadow-sm":"text-gray-500 hover:text-gray-300")}>Create Room</button>
+				<button onClick={()=>setMode("join")} className={clsx("flex-1 py-2 text-xs font-medium rounded-lg transition-all", mode==="join"?"bg-white/10 text-white shadow-sm":"text-gray-500 hover:text-gray-300")}>Join Room</button>
+			</div>
+
+			<form onSubmit={mode==="create" ? handleCreate : handleJoin} className="space-y-4">
+				<div>
+					<label className="text-xs font-medium text-gray-400 mb-1.5 flex items-center gap-2"><User size={12}/> Username</label>
+					<input ref={userRef} autoFocus className="w-full bg-black/40 border border-white/10 rounded-xl p-3 text-sm text-white focus:border-indigo-500 outline-none transition-all placeholder:text-gray-700" placeholder="Enter display name" required />
+				</div>
+				
+				{mode === "join" && (
+					<motion.div initial={{opacity:0, height:0}} animate={{opacity:1, height:'auto'}}>
+						<label className="text-xs font-medium text-gray-400 mb-1.5 flex items-center gap-2"><Hash size={12}/> Room ID</label>
+						<input ref={groupRef} defaultValue={props.defaultGroup} className="w-full bg-black/40 border border-white/10 rounded-xl p-3 text-sm text-white focus:border-indigo-500 outline-none transition-all placeholder:text-gray-700" placeholder="e.g. room-x9z2" required />
+					</motion.div>
+				)}
+
+				{props.error && (
+					<div className="flex items-center gap-2 text-red-400 text-xs bg-red-500/10 p-3 rounded-lg border border-red-500/20">
+						<AlertCircle size={14} /> {props.error}
+					</div>
+				)}
+
+				<button disabled={props.loading} className={clsx("w-full font-bold py-3.5 rounded-xl text-sm transition-all flex items-center justify-center gap-2 shadow-lg", mode==="create" ? "bg-indigo-600 hover:bg-indigo-500 text-white shadow-indigo-500/20" : "bg-white text-black hover:bg-gray-200")}>
+					{props.loading ? <Loader2 size={16} className="animate-spin" /> : (mode === "create" ? "Start New Chat" : "Enter Room")} 
+					{!props.loading && (mode === "create" ? <PlusCircle size={16} /> : <ArrowRight size={16} />)}
+				</button>
+			</form>
+		</motion.div>
+	)
+}
+
+client func ChatScreen(props: any) {
+	const messagesEndRef = useRef(null);
+	const inputRef = useRef(null);
+	const [copied, setCopied] = useState(false);
+
+	useLayoutEffect(() => {
+		messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+	}, [props.messages]);
+
+	const handleSend = (e) => {
+		e.preventDefault();
+		const text = inputRef.current.value.trim();
+		if (!text) return;
+		props.onSend(text);
+		inputRef.current.value = "";
+	};
+
+	const copyLink = () => {
+		const url = window.location.origin + window.location.pathname + "?groupId=" + props.user.groupId;
+		navigator.clipboard.writeText(url);
+		setCopied(true);
+		setTimeout(() => setCopied(false), 2000);
+	};
+
+	return (
+		<motion.div 
+			initial={{opacity:0, scale:0.95}} animate={{opacity:1, scale:1}}
+			className="w-full h-full md:max-w-4xl md:h-[90vh] bg-[#121214] md:border border-white/10 md:rounded-3xl shadow-2xl flex flex-col overflow-hidden relative"
+		>
+			<div className="absolute top-0 left-0 w-64 h-64 bg-purple-500/5 blur-[100px] rounded-full pointer-events-none"></div>
+			<div className="absolute bottom-0 right-0 w-64 h-64 bg-indigo-500/5 blur-[100px] rounded-full pointer-events-none"></div>
+
+			<header className="h-16 border-b border-white/5 bg-[#121214]/50 backdrop-blur-md flex items-center justify-between px-6 z-10">
+				<div className="flex items-center gap-4">
+					<div className="w-10 h-10 bg-gradient-to-br from-indigo-500 to-purple-600 rounded-xl flex items-center justify-center shadow-inner">
+						<Hash size={20} className="text-white"/>
+					</div>
+					<div>
+						<h2 className="text-white font-bold text-sm">{props.user.groupId}</h2>
+						<div className="flex items-center gap-1.5 text-[10px] text-green-400">
+							<span className="w-1.5 h-1.5 bg-green-500 rounded-full animate-pulse"></span>
+							Online as {props.user.username}
+						</div>
+					</div>
+				</div>
+				<div className="flex items-center gap-2">
+					<button onClick={copyLink} className="flex items-center gap-2 bg-white/5 hover:bg-white/10 text-gray-300 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors border border-white/5">
+						{copied ? <CheckCircle size={14} className="text-green-400"/> : <Copy size={14}/>}
+						{copied ? "Copied" : "Link"}
+					</button>
+					<button onClick={props.onLogout} className="p-2 hover:bg-red-500/10 text-gray-500 hover:text-red-400 rounded-lg transition-colors" title="Leave">
+						<LogOut size={18} />
+					</button>
+				</div>
+			</header>
+
+			<div className="flex-1 overflow-y-auto p-6 space-y-6 scrollbar-thin scrollbar-thumb-white/10 z-0">
+				{props.messages.map((msg, i) => {
+					if (msg.type === 'info') {
+						return (
+							<div key={i} className="flex justify-center">
+								<span className="bg-white/5 border border-white/5 text-gray-500 text-[10px] px-3 py-1 rounded-full uppercase tracking-wider font-bold shadow-sm">
+									{msg.content}
+								</span>
+							</div>
+						)
+					}
+					
+					const isMe = msg.sender === props.user.username;
+					return (
+						<motion.div 
+							initial={{opacity:0, y:10}} animate={{opacity:1, y:0}}
+							key={i} 
+							className={clsx("flex gap-3 max-w-[85%]", isMe ? "ml-auto flex-row-reverse" : "")}
+						>
+							<div className={clsx("w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold text-white shrink-0 shadow-lg border border-white/10", msg.color)}>
+								{msg.sender.substring(0,2).toUpperCase()}
+							</div>
+							<div className={clsx("flex flex-col", isMe ? "items-end" : "items-start")}>
+								<div className="flex items-center gap-2 mb-1 px-1">
+									<span className="text-[11px] font-bold text-gray-400">{msg.sender}</span>
+									<span className="text-[9px] text-gray-600">{msg.timestamp}</span>
+								</div>
+								<div className={clsx("px-4 py-2.5 rounded-2xl text-sm leading-relaxed shadow-sm relative", isMe ? "bg-indigo-600 text-white rounded-tr-sm" : "bg-[#1f1f22] text-gray-200 rounded-tl-sm border border-white/5")}>
+									{msg.content}
+								</div>
+							</div>
+						</motion.div>
+					)
+				})}
+				<div ref={messagesEndRef} />
+			</div>
+
+			<div className="p-4 bg-[#121214] border-t border-white/5 z-10">
+				<form onSubmit={handleSend} className="relative flex gap-2">
+					<input ref={inputRef} className="flex-1 bg-black/40 border border-white/10 rounded-xl py-3.5 pl-4 pr-12 text-sm text-white focus:border-indigo-500 outline-none placeholder:text-gray-600 transition-colors shadow-inner" placeholder="Type a message..." />
+					<button className="bg-indigo-600 hover:bg-indigo-500 text-white p-3.5 rounded-xl transition-all shadow-lg shadow-indigo-500/20 active:scale-95">
+						<Send size={18} />
+					</button>
+				</form>
+			</div>
+		</motion.div>
+	)
+}

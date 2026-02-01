@@ -1,0 +1,654 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"math/rand"
+	"net/http"
+	"sync"
+	"time"
+)
+
+// ==================================================================
+// 1. IMPORTS
+// ==================================================================
+client import (
+	"react"
+	"{ useState, useEffect, useRef, useMemo } from 'react'"
+	"{ LayoutDashboard, Server, Activity, Terminal, Settings, Bell, Search, ChevronDown, Command, Cpu, HardDrive, Wifi, LogOut, User, Shield, Power, RefreshCw, Play, Plus, Trash2, Save, CheckCircle, XCircle, AlertTriangle, GitBranch , Globe, X } from 'lucide-react'"
+	"{ clsx } from 'clsx'"
+	"{ AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, BarChart, Bar, Legend } from 'recharts'"
+	"{ motion, AnimatePresence } from 'framer-motion'"
+)
+
+// ==================================================================
+// 2. DATA MODELS (Strict Types)
+// ==================================================================
+
+type UserProfile struct {
+	Name   string `json:"name"`
+	Email  string `json:"email"`
+	Role   string `json:"role"`
+	Avatar string `json:"avatar"`
+}
+
+type ServerStats struct {
+	CpuUsage   int    `json:"cpuUsage"`
+	RamUsage   int    `json:"ramUsage"`
+	DiskUsage  int    `json:"diskUsage"`
+	NetworkIn  string `json:"networkIn"`
+	NetworkOut string `json:"networkOut"`
+}
+
+type Instance struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Region string `json:"region"`
+	IP     string `json:"ip"`
+	Status string `json:"status"` // "Running", "Stopped", "Deploying", "Error"
+	Specs  string `json:"specs"`  // "2 vCPU / 4GB"
+}
+
+type Deployment struct {
+	ID      string `json:"id"`
+	Project string `json:"project"`
+	Commit  string `json:"commit"`
+	Status  string `json:"status"` // "Success", "Failed", "Building"
+	Time    string `json:"time"`
+}
+
+type GraphPoint struct {
+	Time string `json:"time"`
+	Cpu  int    `json:"cpu"`
+	Ram  int    `json:"ram"`
+	Req  int    `json:"req"`
+}
+
+type AppState struct {
+	User        UserProfile  `json:"user"`
+	Stats       ServerStats  `json:"stats"`
+	Instances   []Instance   `json:"instances"`
+	Deployments []Deployment `json:"deployments"`
+	Graph       []GraphPoint `json:"graph"`
+}
+
+// ==================================================================
+// 3. GO BACKEND (The Brain)
+// ==================================================================
+
+var DB = struct {
+	sync.RWMutex
+	State AppState
+}{
+	State: AppState{
+		User: UserProfile{
+			Name:   "Onur Developer",
+			Email:  "Onur@tsgo.dev",
+			Role:   "Super Admin",
+			Avatar: "https://github.com/onurartan.png",
+		},
+		Stats: ServerStats{CpuUsage: 12, RamUsage: 34, DiskUsage: 45, NetworkIn: "1.2 MB/s", NetworkOut: "0.4 MB/s"},
+		Instances: []Instance{
+			{"i-0921", "api-gateway-prod", "us-east-1", "10.0.0.12", "Running", "4 vCPU / 8GB"},
+			{"i-8823", "db-primary-sql", "us-east-1", "10.0.0.55", "Running", "8 vCPU / 32GB"},
+			{"i-1102", "worker-node-01", "eu-central", "10.0.1.20", "Stopped", "2 vCPU / 4GB"},
+		},
+		Deployments: []Deployment{
+			{"d-9921", "tsgo-frontend", "a1b2c3d", "Success", "2m ago"},
+			{"d-9920", "tsgo-backend", "f9e8d7c", "Success", "1h ago"},
+			{"d-9919", "auth-service", "1234567", "Failed", "3h ago"},
+		},
+		Graph: []GraphPoint{},
+	},
+}
+
+func updateSimulation() {
+	DB.Lock()
+	defer DB.Unlock()
+
+	cpu := DB.State.Stats.CpuUsage + (rand.Intn(10) - 5)
+	if cpu < 5 { cpu = 5 }; if cpu > 95 { cpu = 95 }
+	
+	ram := DB.State.Stats.RamUsage + (rand.Intn(6) - 3)
+	if ram < 20 { ram = 20 }; if ram > 90 { ram = 90 }
+
+	req := rand.Intn(500) + 1000
+
+	DB.State.Stats.CpuUsage = cpu
+	DB.State.Stats.RamUsage = ram
+
+	now := time.Now().Format("15:04:05")
+	point := GraphPoint{Time: now, Cpu: cpu, Ram: ram, Req: req}
+	DB.State.Graph = append(DB.State.Graph, point)
+	if len(DB.State.Graph) > 20 {
+		DB.State.Graph = DB.State.Graph[1:]
+	}
+}
+
+// ==================================================================
+// 4. SERVER ACTIONS (API)
+// ==================================================================
+
+server func SyncData(w http.ResponseWriter, r *http.Request) {
+	updateSimulation()
+	DB.RLock()
+	json.NewEncoder(w).Encode(DB.State)
+	DB.RUnlock()
+}
+
+server func UpdateProfile(w http.ResponseWriter, r *http.Request) {
+	var input UserProfile
+	json.NewDecoder(r.Body).Decode(&input)
+	
+	DB.Lock()
+	DB.State.User.Name = input.Name
+	DB.State.User.Email = input.Email
+	DB.Unlock()
+
+	json.NewEncoder(w).Encode(map[string]string{"status": "success", "msg": "Profile updated successfully"})
+}
+
+server func CreateInstance(w http.ResponseWriter, r *http.Request) {
+	var input struct { Name, Region, Specs string }
+	json.NewDecoder(r.Body).Decode(&input)
+
+	DB.Lock()
+	newInst := Instance{
+		ID:     fmt.Sprintf("i-%d", rand.Intn(9000)+1000),
+		Name:   input.Name,
+		Region: input.Region,
+		IP:     fmt.Sprintf("10.0.%d.%d", rand.Intn(255), rand.Intn(255)),
+		Status: "Running",
+		Specs:  input.Specs,
+	}
+	DB.State.Instances = append(DB.State.Instances, newInst)
+	DB.Unlock()
+
+	json.NewEncoder(w).Encode(map[string]string{"status": "success", "msg": "Instance launched: " + newInst.ID})
+}
+
+server func InstanceAction(w http.ResponseWriter, r *http.Request) {
+	var input struct { ID, Action string }
+	json.NewDecoder(r.Body).Decode(&input)
+
+	DB.Lock()
+	msg := ""
+	newList := []Instance{}
+	
+	if input.Action == "delete" {
+		for _, inst := range DB.State.Instances {
+			if inst.ID != input.ID { newList = append(newList, inst) }
+		}
+		DB.State.Instances = newList
+		msg = "Instance deleted"
+	} else {
+		for i, inst := range DB.State.Instances {
+			if inst.ID == input.ID {
+				if input.Action == "stop" { DB.State.Instances[i].Status = "Stopped" }
+				if input.Action == "start" { DB.State.Instances[i].Status = "Running" }
+				if input.Action == "reboot" { DB.State.Instances[i].Status = "Running" } // Simule
+			}
+		}
+		msg = "Instance state updated"
+	}
+	DB.Unlock()
+
+	json.NewEncoder(w).Encode(map[string]string{"status": "success", "msg": msg})
+}
+
+server func TriggerDeploy(w http.ResponseWriter, r *http.Request) {
+	DB.Lock()
+	newDep := Deployment{
+		ID:      fmt.Sprintf("d-%d", rand.Intn(9999)),
+		Project: "tsgo-service",
+		Commit:  fmt.Sprintf("%x", rand.Intn(100000)),
+		Status:  "Building",
+		Time:    "Just now",
+	}
+	
+	DB.State.Deployments = append([]Deployment{newDep}, DB.State.Deployments...)
+	
+	
+	DB.State.Deployments[0].Status = "Success"
+	DB.Unlock()
+
+	json.NewEncoder(w).Encode(map[string]string{"status": "success", "msg": "Deployment triggered"})
+}
+
+// ==================================================================
+// 5. ENTRY POINT
+// ==================================================================
+
+func Dashboard() Page {
+	DB.RLock()
+	data := DB.State
+	// Nil safety
+	if data.Graph == nil { data.Graph = []GraphPoint{} }
+	if data.Instances == nil { data.Instances = []Instance{} }
+	if data.Deployments == nil { data.Deployments = []Deployment{} }
+	DB.RUnlock()
+
+	return Page{
+		Title: "Tsgo Ultimate",
+		Background: "bg-[#030303]",
+		Body: Render("Root", data),
+	}
+}
+
+// ==================================================================
+// 6. FRONTEND (REACT)
+// ==================================================================
+
+client func Root(props: { data: AppState }) {
+	const [data, setData] = useState(props.data);
+	const [tab, setTab] = useState("dashboard");
+	const [toasts, setToasts] = useState([]);
+
+	// TOAST SYSTEM
+	const addToast = (type, msg) => {
+		const id = Date.now();
+		setToasts(prev => [...prev, {id, type, msg}]);
+		setTimeout(() => setToasts(prev => prev.filter(t => t.id !== id)), 4000);
+	};
+
+	// DATA SYNC
+	useEffect(() => {
+		const interval = setInterval(async () => {
+			try {
+				const res = await fetch('/api/SyncData');
+				if(res.ok) setData(await res.json());
+			} catch(e) {}
+		}, 1000);
+		return () => clearInterval(interval);
+	}, []);
+
+	return (
+		<div className="flex h-screen font-sans text-gray-300 selection:bg-indigo-500/30 selection:text-white overflow-hidden bg-[#030303]">
+			{/* SIDEBAR */}
+			<aside className="w-[260px] flex flex-col border-r border-white/5 bg-[#050505] z-20">
+				<div className="h-16 flex items-center px-6 border-b border-white/5">
+					<div className="flex items-center gap-2 text-white">
+						<div className="w-7 h-7 bg-gradient-to-br from-indigo-500 to-purple-600 rounded-lg flex items-center justify-center shadow-lg shadow-indigo-500/20">
+							<Command size={14} className="text-white" />
+						</div>
+						<span className="font-bold tracking-tight text-lg">Tsgo.</span>
+					</div>
+				</div>
+
+				<div className="p-4 space-y-1 flex-1 overflow-y-auto">
+					<div className="text-[10px] uppercase font-bold text-gray-600 mb-2 px-3 tracking-wider">Platform</div>
+					<SidebarItem icon={LayoutDashboard} label="Dashboard" active={tab==="dashboard"} onClick={()=>setTab("dashboard")} />
+					<SidebarItem icon={Server} label="Instances" active={tab==="instances"} onClick={()=>setTab("instances")} />
+					<SidebarItem icon={Activity} label="Deployments" active={tab==="deployments"} onClick={()=>setTab("deployments")} />
+					
+					<div className="text-[10px] uppercase font-bold text-gray-600 mt-6 mb-2 px-3 tracking-wider">Tools</div>
+					<SidebarItem icon={Terminal} label="Terminal" active={tab==="terminal"} onClick={()=>setTab("terminal")} />
+					<SidebarItem icon={Settings} label="Settings" active={tab==="settings"} onClick={()=>setTab("settings")} />
+				</div>
+
+				<div className="p-4 border-t border-white/5">
+					<UserProfileCard user={data.user} onClick={() => setTab("settings")} />
+				</div>
+			</aside>
+
+			{/* MAIN CONTENT */}
+			<div className="flex-1 flex flex-col relative">
+				<header className="h-16 border-b border-white/5 flex items-center justify-between px-8 bg-[#030303]/80 backdrop-blur-md z-10 sticky top-0">
+					<div className="flex items-center text-sm breadcrumbs text-gray-500">
+						<span>platform</span>
+						<span className="mx-2 text-gray-700">/</span>
+						<span className="text-white font-medium capitalize">{tab}</span>
+					</div>
+					<div className="flex items-center gap-4">
+						<button className="relative p-2 hover:bg-white/5 rounded-full transition-colors">
+							<Bell size={16} />
+							<span className="absolute top-2 right-2 w-1.5 h-1.5 bg-red-500 rounded-full"></span>
+						</button>
+					</div>
+				</header>
+
+				<main className="flex-1 overflow-y-auto p-8 scrollbar-hide">
+					<div className="max-w-7xl mx-auto space-y-8 pb-20">
+						{tab === "dashboard" && <DashboardView data={data} />}
+						{tab === "instances" && <InstancesView instances={data.instances} onToast={addToast} />}
+						{tab === "deployments" && <DeploymentsView deployments={data.deployments} onToast={addToast} />}
+						{tab === "settings" && <SettingsView user={data.user} onToast={addToast} />}
+						{tab === "terminal" && <TerminalView />}
+					</div>
+				</main>
+
+				{/* TOAST CONTAINER */}
+				<div className="fixed bottom-6 right-6 flex flex-col gap-2 z-50 pointer-events-none">
+					<AnimatePresence>
+						{toasts.map(t => (
+							<Toast key={t.id} type={t.type} msg={t.msg} />
+						))}
+					</AnimatePresence>
+				</div>
+			</div>
+		</div>
+	)
+}
+
+// ==================================================================
+// VIEWS
+// ==================================================================
+
+client func DashboardView(props: { data: AppState }) {
+	const { data } = props;
+	return (
+		<div className="space-y-6 animate-in fade-in slide-in-from-bottom-2 duration-500">
+			{/* KPI CARDS */}
+			<div className="grid grid-cols-4 gap-4">
+				<MetricCard label="CPU Load" value={data.stats.cpuUsage + "%"} icon={Cpu} color="text-indigo-400" chartData={[20,40,30,50,40,60,data.stats.cpuUsage]} />
+				<MetricCard label="Memory" value={data.stats.ramUsage + "%"} icon={HardDrive} color="text-purple-400" chartData={[60,55,70,65,75,80,data.stats.ramUsage]} />
+				<MetricCard label="Net In" value={data.stats.networkIn} icon={Wifi} color="text-emerald-400" />
+				<MetricCard label="Net Out" value={data.stats.networkOut} icon={Activity} color="text-blue-400" />
+			</div>
+
+			{/* MAIN CHART */}
+			<div className="grid grid-cols-3 gap-6">
+				<div className="col-span-2 bg-[#0A0A0A] border border-white/5 rounded-xl p-6 relative overflow-hidden">
+					<div className="flex justify-between items-center mb-6">
+						<div>
+							<h3 className="text-white font-medium">Performance Metrics</h3>
+							<p className="text-xs text-gray-500">Real-time telemetry across cluster</p>
+						</div>
+						<div className="flex gap-4 text-xs font-medium">
+							<div className="flex items-center gap-2"><div className="w-2 h-2 rounded-full bg-indigo-500"></div> CPU</div>
+							<div className="flex items-center gap-2"><div className="w-2 h-2 rounded-full bg-purple-500"></div> RAM</div>
+							<div className="flex items-center gap-2"><div className="w-2 h-2 rounded-full bg-emerald-500"></div> REQ</div>
+						</div>
+					</div>
+					<div style={{ height: 300, width: '100%' }}>
+						<ResponsiveContainer width="100%" height="100%">
+							<AreaChart data={data.graph || []}>
+								<defs>
+									<linearGradient id="g1" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#6366f1" stopOpacity={0.2}/><stop offset="95%" stopColor="#6366f1" stopOpacity={0}/></linearGradient>
+									<linearGradient id="g2" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#a855f7" stopOpacity={0.2}/><stop offset="95%" stopColor="#a855f7" stopOpacity={0}/></linearGradient>
+								</defs>
+								<CartesianGrid strokeDasharray="3 3" stroke="#151515" vertical={false} />
+								<XAxis dataKey="time" stroke="#333" fontSize={10} tickLine={false} axisLine={false} />
+								<YAxis stroke="#333" fontSize={10} tickLine={false} axisLine={false} />
+								<Tooltip contentStyle={{backgroundColor: '#000', borderColor: '#222', borderRadius:'8px', color:'#fff'}} itemStyle={{fontSize:'12px'}} />
+								<Area type="monotone" dataKey="cpu" stroke="#6366f1" strokeWidth={2} fill="url(#g1)" />
+								<Area type="monotone" dataKey="ram" stroke="#a855f7" strokeWidth={2} fill="url(#g2)" />
+							</AreaChart>
+						</ResponsiveContainer>
+					</div>
+				</div>
+
+				<div className="col-span-1 bg-[#0A0A0A] border border-white/5 rounded-xl p-6 flex flex-col">
+					<h3 className="text-white font-medium mb-4">Traffic Source</h3>
+					<div style={{ height: 200, width: '100%' }} className="flex-1">
+						<ResponsiveContainer width="100%" height="100%">
+							<BarChart data={[{name:'US', val:400}, {name:'EU', val:300}, {name:'AS', val:200}, {name:'SA', val:100}]}>
+								<Bar dataKey="val" fill="#333" radius={[4,4,0,0]} />
+								<XAxis dataKey="name" stroke="#333" fontSize={10} tickLine={false} axisLine={false} />
+							</BarChart>
+						</ResponsiveContainer>
+					</div>
+					<div className="mt-4 space-y-2">
+						<div className="flex justify-between text-xs"><span className="text-gray-400">US-East</span><span className="text-white">42%</span></div>
+						<div className="w-full bg-white/5 h-1 rounded-full"><div className="bg-indigo-500 h-1 rounded-full" style={{width:'42%'}}></div></div>
+					</div>
+				</div>
+			</div>
+		</div>
+	)
+}
+
+client func InstancesView(props: any) {
+	const [modal, setModal] = useState(false);
+	const nameRef = useRef(null);
+	
+	const create = async () => {
+		const name = nameRef.current.value;
+		if(!name) return;
+		await fetch('/api/CreateInstance', { method:'POST', body: JSON.stringify({Name: name, Region: "us-east-1", Specs: "2 vCPU / 4GB"}) });
+		props.onToast('success', 'Instance provisioning started');
+		setModal(false);
+	};
+
+	const action = async (id, act) => {
+		await fetch('/api/InstanceAction', { method:'POST', body: JSON.stringify({ID: id, Action: act}) });
+		props.onToast(act === 'delete' ? 'error' : 'success', `Instance ${act} command sent`);
+	};
+
+	return (
+		<div className="space-y-6">
+			<div className="flex justify-between items-center">
+				<div>
+					<h2 className="text-xl font-bold text-white">Instances</h2>
+					<p className="text-xs text-gray-500">Manage your virtual machines.</p>
+				</div>
+				<button onClick={()=>setModal(true)} className="bg-white text-black px-4 py-2 rounded-lg text-xs font-bold hover:bg-gray-200 transition-colors flex items-center gap-2">
+					<Plus size={14} /> Launch Instance
+				</button>
+			</div>
+
+			<div className="border border-white/5 rounded-xl overflow-hidden bg-[#0A0A0A]">
+				<table className="w-full text-left text-xs">
+					<thead className="bg-white/5 text-gray-400 border-b border-white/5">
+						<tr>
+							<th className="px-6 py-3 font-medium">Name</th>
+							<th className="px-6 py-3 font-medium">IP Address</th>
+							<th className="px-6 py-3 font-medium">Specs</th>
+							<th className="px-6 py-3 font-medium">Region</th>
+							<th className="px-6 py-3 font-medium">Status</th>
+							<th className="px-6 py-3 font-medium text-right">Controls</th>
+						</tr>
+					</thead>
+					<tbody className="divide-y divide-white/5">
+						{props.instances.map((inst, i) => (
+							<tr key={i} className="hover:bg-white/[0.02] transition-colors group">
+								<td className="px-6 py-4">
+									<div className="font-medium text-white">{inst.name}</div>
+									<div className="text-[10px] text-gray-600 font-mono">{inst.id}</div>
+								</td>
+								<td className="px-6 py-4 text-gray-400 font-mono">{inst.ip}</td>
+								<td className="px-6 py-4 text-gray-400">{inst.specs}</td>
+								<td className="px-6 py-4 text-gray-400 flex items-center gap-2">
+									<Globe size={12} /> {inst.region}
+								</td>
+								<td className="px-6 py-4">
+									<StatusBadge status={inst.status} />
+								</td>
+								<td className="px-6 py-4 text-right">
+									<div className="flex items-center justify-end gap-2 opacity-50 group-hover:opacity-100 transition-opacity">
+										<button onClick={()=>action(inst.id, 'start')} className="p-1.5 hover:bg-white/10 rounded text-green-400"><Play size={14}/></button>
+										<button onClick={()=>action(inst.id, 'stop')} className="p-1.5 hover:bg-white/10 rounded text-yellow-400"><Power size={14}/></button>
+										<button onClick={()=>action(inst.id, 'delete')} className="p-1.5 hover:bg-red-500/20 rounded text-red-400"><Trash2 size={14}/></button>
+									</div>
+								</td>
+							</tr>
+						))}
+					</tbody>
+				</table>
+			</div>
+
+			<Modal open={modal} onClose={()=>setModal(false)} title="New Instance">
+				<div className="space-y-4">
+					<div>
+						<label className="text-xs text-gray-500 mb-1 block">Instance Name</label>
+						<input ref={nameRef} className="w-full bg-[#111] border border-white/10 rounded-lg p-2.5 text-sm text-white focus:border-indigo-500 outline-none" placeholder="e.g. web-worker-03" />
+					</div>
+					<button onClick={create} className="w-full bg-white text-black py-2.5 rounded-lg text-sm font-bold hover:bg-gray-200">Launch Now</button>
+				</div>
+			</Modal>
+		</div>
+	)
+}
+
+client func SettingsView(props: any) {
+	const [form, setForm] = useState(props.user);
+	
+	const save = async () => {
+		await fetch('/api/UpdateProfile', { method:'POST', body: JSON.stringify(form) });
+		props.onToast('success', 'Profile updated successfully');
+	};
+
+	return (
+		<div className="max-w-2xl">
+			<h2 className="text-xl font-bold text-white mb-6">Account Settings</h2>
+			<div className="bg-[#0A0A0A] border border-white/5 rounded-xl p-8 space-y-6">
+				<div className="flex items-center gap-6">
+					<img src={form.avatar} className="w-20 h-20 rounded-full border-2 border-white/10" />
+					<button className="bg-white/5 border border-white/5 text-white px-4 py-2 rounded-lg text-xs font-medium hover:bg-white/10">Change Avatar</button>
+				</div>
+				<div className="grid grid-cols-2 gap-6">
+					<div>
+						<label className="text-xs text-gray-500 mb-1 block">Display Name</label>
+						<input value={form.name} onChange={(e)=>setForm({...form, name:e.target.value})} className="w-full bg-[#111] border border-white/10 rounded-lg p-2.5 text-sm text-white focus:border-indigo-500 outline-none" />
+					</div>
+					<div>
+						<label className="text-xs text-gray-500 mb-1 block">Email Address</label>
+						<input value={form.email} onChange={(e)=>setForm({...form, email:e.target.value})} className="w-full bg-[#111] border border-white/10 rounded-lg p-2.5 text-sm text-white focus:border-indigo-500 outline-none" />
+					</div>
+				</div>
+				<div className="pt-4 border-t border-white/5 flex justify-end">
+					<button onClick={save} className="bg-indigo-600 text-white px-6 py-2.5 rounded-lg text-sm font-medium hover:bg-indigo-500 flex items-center gap-2">
+						<Save size={16} /> Save Changes
+					</button>
+				</div>
+			</div>
+		</div>
+	)
+}
+
+client func DeploymentsView(props: any) {
+	const trigger = async () => {
+		await fetch('/api/TriggerDeploy', { method:'POST' });
+		props.onToast('info', 'Deployment initiated...');
+	};
+
+	return (
+		<div className="space-y-6">
+			<div className="flex justify-between items-center">
+				<h2 className="text-xl font-bold text-white">Deployments</h2>
+				<button onClick={trigger} className="bg-indigo-600 text-white px-4 py-2 rounded-lg text-xs font-bold hover:bg-indigo-500 flex items-center gap-2">
+					<RefreshCw size={14} /> Trigger Deploy
+				</button>
+			</div>
+			<div className="space-y-3">
+				{props.deployments.map((dep, i) => (
+					<div key={i} className="bg-[#0A0A0A] border border-white/5 p-4 rounded-xl flex items-center justify-between hover:border-white/10 transition-colors">
+						<div className="flex items-center gap-4">
+							<div className={clsx("w-10 h-10 rounded-full flex items-center justify-center bg-white/5", dep.status==="Success"?"text-green-400":dep.status==="Failed"?"text-red-400":"text-yellow-400")}>
+								<GitBranch size={18} />
+							</div>
+							<div>
+								<div className="text-sm font-medium text-white">{dep.project}</div>
+								<div className="text-xs text-gray-500 font-mono">commit {dep.commit}</div>
+							</div>
+						</div>
+						<div className="flex items-center gap-6">
+							<span className="text-xs text-gray-500">{dep.time}</span>
+							<StatusBadge status={dep.status} />
+						</div>
+					</div>
+				))}
+			</div>
+		</div>
+	)
+}
+
+client func TerminalView() {
+	return (
+		<div className="h-[60vh] bg-black border border-white/10 rounded-xl flex flex-col font-mono text-sm overflow-hidden">
+			<div className="bg-[#111] px-4 py-2 border-b border-white/5 flex gap-2">
+				<div className="w-3 h-3 rounded-full bg-red-500/20"></div>
+				<div className="w-3 h-3 rounded-full bg-yellow-500/20"></div>
+				<div className="w-3 h-3 rounded-full bg-green-500/20"></div>
+			</div>
+			<div className="flex-1 p-4 text-gray-300">
+				<div><span className="text-green-500">➜</span> <span className="text-blue-400">~</span> tsgo-cli status</div>
+				<div className="text-gray-500 mb-4">All systems operational. Uptime: 14d 2h.</div>
+				<div><span className="text-green-500">➜</span> <span className="text-blue-400">~</span> <span className="animate-pulse">_</span></div>
+			</div>
+		</div>
+	)
+}
+
+// ==================================================================
+// SHARED COMPONENTS
+// ==================================================================
+
+client func SidebarItem(props: any) {
+	const Icon = props.icon;
+	return (
+		<button onClick={props.onClick} className={clsx(
+			"w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm font-medium transition-all group",
+			props.active ? "bg-white text-black" : "text-gray-500 hover:text-white hover:bg-white/5"
+		)}>
+			<Icon size={16} />
+			{props.label}
+		</button>
+	)
+}
+
+client func UserProfileCard(props: any) {
+	return (
+		<button onClick={props.onClick} className="flex items-center gap-3 w-full hover:bg-white/5 p-2 rounded-xl transition-colors text-left">
+			<img src={props.user.avatar} className="w-8 h-8 rounded-full border border-white/10" />
+			<div className="flex-1 overflow-hidden">
+				<div className="text-xs font-bold text-white truncate">{props.user.name}</div>
+				<div className="text-[10px] text-gray-500 truncate">{props.user.email}</div>
+			</div>
+			<Settings size={14} className="text-gray-600" />
+		</button>
+	)
+}
+
+client func MetricCard(props: any) {
+	const Icon = props.icon;
+	return (
+		<div className="bg-[#0A0A0A] border border-white/5 p-5 rounded-xl hover:border-white/10 transition-colors">
+			<div className="flex justify-between items-start mb-4">
+				<div className={clsx("p-2 rounded-lg bg-white/5", props.color)}><Icon size={18} /></div>
+			</div>
+			<div className="text-2xl font-bold text-white tracking-tight">{props.value}</div>
+			<div className="text-gray-500 text-xs font-medium mt-1">{props.label}</div>
+		</div>
+	)
+}
+
+client func StatusBadge(props: any) {
+	const styles = {
+		Running: "bg-green-500/10 text-green-400 border-green-500/20",
+		Stopped: "bg-red-500/10 text-red-400 border-red-500/20",
+		Success: "bg-emerald-500/10 text-emerald-400 border-emerald-500/20",
+		Building: "bg-yellow-500/10 text-yellow-400 border-yellow-500/20",
+		Failed: "bg-red-500/10 text-red-400 border-red-500/20"
+	};
+	return (
+		<span className={clsx("inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-medium border", styles[props.status] || styles.Stopped)}>
+			{props.status}
+		</span>
+	)
+}
+
+client func Toast(props: any) {
+	return (
+		<motion.div initial={{opacity:0, y:20}} animate={{opacity:1, y:0}} exit={{opacity:0, x:20}} className="bg-[#111] border border-white/10 p-4 rounded-xl shadow-2xl flex items-center gap-3 w-80 pointer-events-auto">
+			{props.type === 'success' ? <CheckCircle size={18} className="text-green-500" /> : <AlertTriangle size={18} className="text-red-500" />}
+			<div>
+				<div className={clsx("text-xs font-bold", props.type==='success'?"text-green-500":"text-red-500")}>{props.type.toUpperCase()}</div>
+				<div className="text-xs text-gray-400">{props.msg}</div>
+			</div>
+		</motion.div>
+	)
+}
+
+client func Modal(props: any) {
+	if (!props.open) return null;
+	return (
+		<div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
+			<motion.div initial={{opacity:0, scale:0.95}} animate={{opacity:1, scale:1}} className="bg-[#0A0A0A] border border-white/10 w-full max-w-sm rounded-xl p-6 shadow-2xl relative">
+				<button onClick={props.onClose} className="absolute top-4 right-4 text-gray-500 hover:text-white"><X size={18}/></button>
+				<h3 className="text-white font-bold mb-6 text-lg">{props.title}</h3>
+				{props.children}
+			</motion.div>
+		</div>
+	)
+}
